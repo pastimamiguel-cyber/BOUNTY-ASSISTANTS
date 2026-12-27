@@ -1,0 +1,31 @@
+name: bounty-worker
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+permissions:
+  contents: read
+concurrency: bounty-worker
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+          cache: false
+      - run: pip install semgrep bandit
+      - run: |
+          go install github.com/zricethezav/gitleaks/v8@latest
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - run: python worker.py
+        env:
+          WORKER_TOKEN: ${{ secrets.WORKER_TOKEN }}
