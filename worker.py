@@ -1,12 +1,12 @@
-"""Multi-scanner worker (Semgrep, Gitleaks, OSV-Scanner, Bandit).
+"""Multi-scanner worker (Semgrep, Gitleaks, OSV-Scanner, Bandit, Slither).
 Static analysis only. Prints counts only: public Action logs must not show leads."""
-import json, os, re, subprocess, tempfile, time, urllib.request, urllib.error
+import json, os, re, subprocess, sys, tempfile, time, urllib.request, urllib.error
 
 URL = "https://iqvswrfwitzmxevykcis.supabase.co/functions/v1/ingest"
 TOKEN = os.environ.pop("WORKER_TOKEN", "")
 SAFE_ENV = {k: os.environ[k] for k in ("PATH", "HOME") if k in os.environ}  # no token for tools
 SKIP = re.compile(r"(^|/)(test|tests|mock|mocks|examples?|fixtures|archive|node_modules)/")
-RANK = {"gitleaks": 3, "semgrep": 2, "bandit": 1, "osv": 0}
+RANK = {"gitleaks": 3, "semgrep": 2, "bandit": 1, "osv": 0, "slither": 2}
 
 
 def api(body):
@@ -88,6 +88,52 @@ def bandit(d):
                  f"CWE-{r.get('issue_cwe', {}).get('id', 'none')}") for r in json.loads(p.stdout).get("results", [])]
 
 
+def slither(d):
+    """Compiles each contract with plain solc, so the repository's own build scripts never run."""
+    files = []
+    for folder, _, names in os.walk(d):
+        for n in names:
+            full = os.path.join(folder, n)
+            if n.endswith(".sol") and not os.path.islink(full) and not SKIP.search(os.path.relpath(full, d)):
+                files.append(full)
+    leads, failed, checked, start = [], 0, 0, time.time()
+    for full in sorted(files):
+        if checked >= 40 or time.time() - start > 600:
+            break
+        checked += 1
+        with open(full, errors="ignore") as f:
+            m = re.search(r"pragma\s+solidity[^;\d]*(0\.\d+\.\d+)", f.read())
+        if not m:
+            failed += 1
+            continue
+        try:
+            with tempfile.TemporaryDirectory() as work:  # outside the repo: its config files are ignored
+                out = os.path.join(work, "out.json")
+                SAFE_ENV["SOLC_VERSION"] = m[1]
+                run(["solc-select", "install", m[1]], work, 120)
+                run(["slither", full, "--compile-force-framework", "solc", "--solc-args",
+                     f"--base-path {d} --allow-paths {d}", "--json", out, "--fail-none"], work, 90)
+                with open(out) as f:
+                    report = json.load(f)
+            if not report.get("success"):
+                raise ValueError
+            for r in report.get("results", {}).get("detectors", []):
+                if r["impact"] not in ("High", "Medium"):
+                    continue
+                for el in r["elements"][:1]:
+                    src = el["source_mapping"]
+                    leads.append(lead("slither", r["check"], src["filename_relative"].lstrip("/"),
+                                      src["lines"][0], r["description"]))
+                    leads[-1]["file_path"] = os.path.relpath(src["filename_absolute"], os.path.realpath(d))
+        except Exception:
+            failed += 1
+        finally:
+            SAFE_ENV.pop("SOLC_VERSION", None)
+    skipped = len(files) - checked
+    note = f"slither: {failed} contracts did not compile, {skipped} not checked" if failed or skipped else None
+    return leads, note
+
+
 def merge(d, leads):
     """One entry per file and line; agreement between code scanners is noted and sorted first."""
     groups = {}
@@ -130,16 +176,26 @@ def scan(job):
                 leads += tool(d)
             except Exception as e:
                 problems.append(f"{tool.__name__}: {type(e).__name__}")
+        try:
+            found, note = slither(d)
+            leads += found
+            if note:
+                problems.append(note)
+        except Exception as e:
+            problems.append(f"slither: {type(e).__name__}")
         findings = merge(d, leads)
         if len(findings) > 500:
             problems.append(f"{len(findings) - 500} leads over the limit not sent")
         return {"status": "partial" if problems else "complete",
                 "engine_version": run(["semgrep", "--version"]).stdout.strip() or "unknown",
-                "rules_version": "multi-2", "files_analyzed": scanned, "files_total": scanned,
+                "rules_version": "multi-3", "files_analyzed": scanned, "files_total": scanned,
                 "findings": findings[:500], "error": "; ".join(problems)[:300] or None}
 
 
 def main():
+    p = run([sys.executable, "-m", "pip", "install", "-q", "slither-analyzer==0.11.3", "solc-select==1.1.0"])
+    if p.returncode:
+        print("Slither install failed; contract checks will be reported as incomplete")
     start = time.time()
     while time.time() - start < 20 * 60:
         code, job = api({"action": "claim"})
